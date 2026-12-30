@@ -9,7 +9,7 @@ headless="${OMARCHY_SOURCE:?Set OMARCHY_SOURCE to a checkout of omacom/omarchy}/
 logs=$(mktemp -d)
 status=0
 
-for part in rebuild switch tidy defaults reboot monitors monitors_changed plugin; do
+for part in rebuild switch tidy defaults reboot monitors monitors_changed safety plugin; do
   bash "$headless" test/respec-test.sh "$part" >"$logs/$part" 2>&1 &
   pids[$!]=$part
 done

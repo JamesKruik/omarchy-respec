@@ -34,8 +34,8 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/loadouts"
 MONITOR_BLOCKS="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/workspaces"
 # Window addresses only mean something to the Hyprland that issued them. The
 # folder keeps its name from before the rename, so hidden windows are still found.
-LIVE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-loadout/${HYPRLAND_INSTANCE_SIGNATURE:-none}"
-mkdir -p "$LOADOUTS_DIR" "$STATE_DIR" "$LIVE_DIR"
+RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$EUID}"
+LIVE_DIR="$RUNTIME_DIR/omarchy-loadout/${HYPRLAND_INSTANCE_SIGNATURE:-none}"
 
 fail() {
   echo "respec: $1" >&2
@@ -43,6 +43,22 @@ fail() {
   [[ -t 2 ]] || omarchy-notification-send -u critical -g 󱂬 "Respec" "$1" >/dev/null 2>&1
   exit 1
 }
+
+# A folder, not a link to one, that is ours and that $2 (an octal mask) keeps
+# others out of.
+is_private() {
+  [[ -d $1 && ! -L $1 && -O $1 ]] && (( (8#$(stat -c %a -- "$1") & 8#$2) == 0 ))
+}
+
+# Live state says which windows to move and which pages they show, so nobody
+# else may be able to put it there. There is no falling back to a shared folder.
+is_private "$RUNTIME_DIR" 022 || fail "Needs a private XDG_RUNTIME_DIR; '$RUNTIME_DIR' is not one"
+mkdir -p "$LOADOUTS_DIR" "$STATE_DIR" || fail "Could not create the folders for loadouts"
+for dir in "${LIVE_DIR%/*}" "$LIVE_DIR"; do
+  mkdir "$dir" 2>/dev/null
+  is_private "$dir" 077 || fail "'$dir' is not a private folder"
+done
+unset dir
 
 loadout_file() {
   if [[ $1 == "$UNSAVED" ]]; then
@@ -74,7 +90,7 @@ active_loadout() {
 
 # The last one is also kept on disk, for offer_restore to find after a reboot.
 set_active() {
-  echo "$1" >"$LIVE_DIR/active"
+  write_file "$LIVE_DIR/active" <<<"$1"
   if [[ $1 == "$UNSAVED" ]]; then
     rm -f "$STATE_DIR/last-active"
   else
@@ -95,9 +111,13 @@ loadout_names() {
   done
 }
 
+# Written beside the file under a name nobody can guess, then put in its place.
 write_file() {
-  local file=$1
-  cat >"$file.tmp" && mv "$file.tmp" "$file"
+  local file=$1 temporary
+  temporary=$(mktemp -- "$file.XXXXXXXXXX") || return 1
+  cat >"$temporary" && mv -fT -- "$temporary" "$file" && return 0
+  rm -f -- "$temporary"
+  return 1
 }
 
 # --- Hyprland ---------------------------------------------------------------
@@ -163,6 +183,16 @@ show_workspace() {
 }
 
 # --- Working out how to reopen a window -------------------------------------
+
+# Web apps all have the same command, and are told apart by their address. This
+# is also how loadouts used to save them, so older ones still match.
+APP='def app: (.command // "") + (if (.url // "") != "" then " " + .url else "" end);'
+
+# An address in full, without anything that would need quoting to be one.
+is_url() {
+  local LC_ALL=C
+  [[ $1 =~ ^https?://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?([/?#][][A-Za-z0-9._~:/?#@!\$\&\'\(\)*+,\;=%-]*)?$ ]]
+}
 
 quote_command() {
   local quoted
@@ -244,8 +274,14 @@ desktop_entry() {
 }
 
 describe_app() {
-  local pid=$1 class=$2 entry exec_line address
+  local pid=$1 class=$2 entry exec_line url=""
   local -a argv=()
+
+  # A web app without a launcher: its class is the URL with / turned into _. The
+  # class is the app's own to choose, so what it says is only ever an address.
+  if [[ $class =~ ^chrome-(.+)__(.*)-(Default|Profile_[0-9]+)$ ]]; then
+    url="https://${BASH_REMATCH[1]}/${BASH_REMATCH[2]//_//}"
+  fi
 
   if entry=$(desktop_entry "$class"); then
     if grep -q '^Categories=.*WebBrowser' "$entry"; then
@@ -254,10 +290,8 @@ describe_app() {
     else
       jq -nc --arg command "$(basename "$entry")" '{ kind: "app", command: $command }'
     fi
-  elif [[ $class =~ ^chrome-(.+)__(.*)-(Default|Profile_[0-9]+)$ ]]; then
-    # A web app without a launcher: its class is the URL with / turned into _.
-    address="${BASH_REMATCH[1]}/${BASH_REMATCH[2]//_//}"
-    jq -nc --arg command "omarchy-launch-webapp https://$address" '{ kind: "app", command: $command }'
+  elif is_url "$url"; then
+    jq -nc --arg url "$url" '{ kind: "app", command: "omarchy-launch-webapp", url: $url }'
   else
     mapfile -d '' -t argv <"/proc/$pid/cmdline"
     jq -nc --arg command "$(quote_command "${argv[@]}")" --arg dir "$(readlink "/proc/$pid/cwd" || echo "$HOME")" \
@@ -438,12 +472,18 @@ build_workspace() {
 
 # Sets STARTED to the process, which lasts as long as the app it becomes.
 start_window() {
-  local window=$1 kind command dir class keep_shell shell=${SHELL:-/bin/bash}
+  local window=$1 kind command dir class url keep_shell shell=${SHELL:-/bin/bash}
   local -a urls=() args=()
   kind=$(jq -r .kind <<<"$window")
   command=$(jq -r '.command // ""' <<<"$window")
   dir=$(jq -r '.dir // ""' <<<"$window")
   class=$(jq -r .class <<<"$window")
+  url=$(jq -r '.url // ""' <<<"$window")
+  # Loadouts used to have a web app's address in its command.
+  if [[ $kind == "app" && $command == "omarchy-launch-webapp "* ]]; then
+    url=${command#* }
+    command="omarchy-launch-webapp"
+  fi
   [[ -d $dir ]] || dir=$HOME
 
   # 9 is the launch lock, which an app would hold for as long as it runs.
@@ -467,7 +507,15 @@ start_window() {
     STARTED=$!
     ;;
   *)
-    if [[ $command == *.desktop ]]; then
+    if [[ $command == "omarchy-launch-webapp" ]]; then
+      # Handed over as it is, never through a shell. false stands in for an app
+      # that did not start.
+      if is_url "$url"; then
+        setsid uwsm-app -- omarchy-launch-webapp "$url" &>/dev/null 9>&- &
+      else
+        false &
+      fi
+    elif [[ $command == *.desktop ]]; then
       setsid uwsm-app -- "$command" &>/dev/null 9>&- &
     else
       (cd "$dir" && exec setsid uwsm-app -- bash -c "$command") &>/dev/null 9>&- &
@@ -484,9 +532,9 @@ window_classes() {
   local -a files=()
   mapfile -t files < <(find "$LOADOUTS_DIR" "$LIVE_DIR" -name '*.json')
   # One unreadable loadout should not get in the way of opening another.
-  cat "${files[@]}" /dev/null | jq -nc --argjson window "$1" '
+  cat "${files[@]}" /dev/null | jq -nc --argjson window "$1" "$APP"'
     [$window.class, (try (inputs | .windows[]? |
-      select($window.kind != "terminal" and .kind == $window.kind and .command == $window.command) | .class) catch empty)] |
+      select($window.kind != "terminal" and .kind == $window.kind and app == ($window | app)) | .class) catch empty)] |
     map(strings | ascii_downcase) | unique'
 }
 
@@ -609,17 +657,17 @@ MATCH_WINDOWS='
 # Give the windows a loadout still misses the ones that are open in another, so
 # that they move over instead of being opened twice. $known is every loadout,
 # saved and running, and $open the hidden windows with the pages they began on.
-REUSE_WINDOWS='
+REUSE_WINDOWS=$APP'
   def lower: (. // "") | ascii_downcase;
   # Typed as claude, but running as /usr/lib/claude-code/claude.
   def program: (. // "") | split(" ") | if length > 0 then .[0] |= (split("/") | last) else . end;
   def same_app($w): (.class | lower) as $class |
     $class == ($w.class | lower) or
-    any($known[]; .kind == $w.kind and .command == $w.command and (.class | lower) == $class);
+    any($known[]; .kind == $w.kind and app == ($w | app) and (.class | lower) == $class);
   def exact($w): .kind == $w.kind and (
     if .kind == "terminal" then .class == $w.class and .dir == $w.dir and (.command | program) == ($w.command | program)
     elif .kind == "browser" then same_app($w) and .pages == ($w.urls // [])
-    else same_app($w) or .command == $w.command end);
+    else same_app($w) or app == ($w | app) end);
   # Any browser window will do when no pages were asked for.
   def close($w): .kind == "browser" and $w.kind == "browser" and ($w.urls // []) == [] and same_app($w);
   def take(matches):
@@ -708,7 +756,7 @@ desktop_window() {
 }
 
 webapp_window() {
-  jq -nc --arg class "$(omarchy-webapp-window-class "$1")" --arg command "omarchy-launch-webapp $1" '{ kind: "app", class: $class, command: $command }'
+  jq -nc --arg class "$(omarchy-webapp-window-class "$1")" --arg url "$1" '{ kind: "app", class: $class, command: "omarchy-launch-webapp", url: $url }'
 }
 
 editor_window() {
@@ -973,7 +1021,7 @@ rename() {
   [[ $new != "$UNSAVED" && ! -f $(loadout_file "$new") ]] || fail "The name '$new' is taken"
   mv "$(loadout_file "$1")" "$(loadout_file "$new")"
   [[ -f $LIVE_DIR/$1.json ]] && mv "$LIVE_DIR/$1.json" "$LIVE_DIR/$new.json"
-  [[ $(active_loadout) == "$1" ]] && echo "$new" >"$LIVE_DIR/active"
+  [[ $(active_loadout) == "$1" ]] && write_file "$LIVE_DIR/active" <<<"$new"
   [[ $(last_active) == "$1" ]] && write_file "$STATE_DIR/last-active" <<<"$new"
   return 0
 }
@@ -984,7 +1032,7 @@ edit() {
   file=$(loadout_file "$name")
 
   while true; do
-    choice=$( (jq -r '.windows | to_entries[] | "\(.key + 1). [\(.value.workspace)] \(.value.class)  \(.value | if .kind == "browser" then (.urls | join(" ")) else .command end)"' "$file"
+    choice=$( (jq -r "$APP"'.windows | to_entries[] | "\(.key + 1). [\(.value.workspace)] \(.value.class)  \(.value | if .kind == "browser" then (.urls | join(" ")) else app end)"' "$file"
       echo "Edit as a file") | gum choose --header="$name: pick a window to change (esc when done)") || return 0
 
     if [[ $choice == "Edit as a file" ]]; then
@@ -995,8 +1043,9 @@ edit() {
 
     index=$(( ${choice%%.*} - 1 ))
     window=$(jq -c ".windows[$index]" "$file")
-    kind=$(jq -r .kind <<<"$window")
+    kind=$(jq -r 'if (.url // "") != "" then "webapp" else .kind end' <<<"$window")
     case $kind in
+    webapp) field=$(gum choose Page Workspace Remove) || continue ;;
     browser) field=$(gum choose Pages Command Workspace Remove) || continue ;;
     terminal) field=$(gum choose Command Folder Workspace Remove) || continue ;;
     *) field=$(gum choose Command Workspace Remove) || continue ;;
@@ -1006,6 +1055,11 @@ edit() {
     Pages)
       value=$(gum input --width=0 --header="Pages to open, separated by spaces" --value="$(jq -r '.urls | join(" ")' <<<"$window")") || continue
       jq --arg value "$value" ".windows[$index].urls = (\$value | split(\" \") | map(select(. != \"\")))" "$file" | write_file "$file"
+      ;;
+    Page)
+      value=$(gum input --width=0 --header="Page to open" --value="$(jq -r .url <<<"$window")") || continue
+      is_url "$value" || { gum confirm --affirmative="OK" --negative="" "That is not a web address, so it was not changed"; continue; }
+      jq --arg value "$value" ".windows[$index].url = \$value" "$file" | write_file "$file"
       ;;
     Remove) jq "del(.windows[$index])" "$file" | write_file "$file" ;;
     *)
@@ -1024,12 +1078,12 @@ show() {
   require_loadout "$1"
   file=$(loadout_file "$1")
 
-  jq -r '
+  jq -r "$APP"'
     def short: (if .kind == "terminal" and .command != "" then (.command | split(" ")[0] | split("/") | last) else .class end) | sub("^org\\.omarchy\\."; "");
     def detail:
       if .kind == "browser" then (.urls | join(" "))
       elif .kind == "terminal" then "\(.dir)\(if .command != "" then " $ " + .command else "" end)"
-      else .command end;
+      else app end;
     (.windows | group_by(.workspace))[] |
     "W\t\(.[0].workspace)",
     (sort_by(.floating)[] | "B\t\([.at[0] / .area[0], .at[1] / .area[1], .size[0] / .area[0], .size[1] / .area[1]] | map(tostring) | join("\t"))\t\(short)"),

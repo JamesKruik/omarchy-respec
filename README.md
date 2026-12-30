@@ -35,9 +35,9 @@ Omarchy with its shell and Hyprland's Lua configuration; tested on Omarchy 4.6.3
 ### What it touches
 
 - It never edits your configuration. The extras below are yours to add.
-- It writes only its own files: your loadouts in `~/.config/omarchy/loadouts/`, its state in `~/.local/state/omarchy/loadouts/`, and what is open now in `$XDG_RUNTIME_DIR`. Changing a workspace's tiling layout goes through Omarchy's own command, which remembers it.
+- It writes only its own files: your loadouts in `~/.config/omarchy/loadouts/`, its state in `~/.local/state/omarchy/loadouts/`, and what is open now in `$XDG_RUNTIME_DIR`. That has to be a private folder, as it is on Omarchy; Respec stops rather than use a shared one such as `/tmp`. Changing a workspace's tiling layout goes through Omarchy's own command, which remembers it.
 - It makes no network requests of its own, collects nothing and needs no root access. A browser it opens loads the pages in the loadout.
-- Launching a loadout runs the commands saved in it, so only use loadout files you trust.
+- Launching a loadout runs the commands saved in it, so only use loadout files you trust. The address of a web app is taken from its window, so it is checked and handed over as an address, never run as a command.
 
 ### Optional extras
 
@@ -124,7 +124,7 @@ Everything is also a command. Quote names that have spaces.
 
 To change the layout, launch the loadout, rearrange the windows, and save it again under the same name. The pages you entered for its browsers are filled in again.
 
-To change what a window opens, press ctrl-e and pick the window. You can change its command, workspace, folder (terminals) or pages (browsers), or remove it. "Edit as a file" opens the whole loadout in your `$EDITOR`.
+To change what a window opens, press ctrl-e and pick the window. You can change its command, workspace, folder (terminals) or pages (browsers and web apps), or remove it. "Edit as a file" opens the whole loadout in your `$EDITOR`.
 
 ### What happens when you switch
 

@@ -3,7 +3,7 @@
 # Rebuilds real windows in a hidden nested Hyprland. test/all runs every part;
 # to run one, go through test/headless in a checkout of omacom/omarchy:
 #
-#   ~/path/to/omarchy/test/headless test/respec-test.sh rebuild|switch|tidy|defaults|reboot|monitors|monitors_changed|plugin
+#   ~/path/to/omarchy/test/headless test/respec-test.sh rebuild|switch|tidy|defaults|reboot|monitors|monitors_changed|safety|plugin
 
 set -o pipefail
 
@@ -400,6 +400,67 @@ test_monitors_changed() {
   respec launch desk </dev/null; status=$?; sleep 0.5
   check "with the monitor unplugged all windows open on the other" "$status $(screens | jq -c 'map(split(" ")[2]) | unique + [length]')" '0 ["HEADLESS-1",4]'
   check "scaled to fit" "$(hyprctl clients -j | jq 'all(.[]; .at[0] >= 0 and .at[1] >= 0 and .at[0] + .size[0] <= 1920 and .at[1] + .size[1] <= 1080)')" "true"
+}
+
+# What an app says about itself is never run, and state stays out of shared folders.
+test_safety() {
+  local folder="$XDG_CONFIG_HOME/omarchy/loadouts" class page status shared old
+  cat >"$TMP/bin/omarchy-launch-webapp" <<'STUB'
+#!/bin/bash
+printf 'webapp <%s>\n' "$@" >>"$LOG"
+exec fakebrowser -a "$(cat "$LOG.class")" sleep 300
+STUB
+  chmod +x "$TMP/bin/omarchy-launch-webapp"
+
+  # A window class that is also a shell command.
+  reboot
+  class='chrome-a.test__x;touch$IFS$PWNED;-Default'
+  export PWNED="$TMP/pwned"
+  echo "$class" >"$LOG.class"
+  open_new fakebrowser -a "$class" sleep 300
+  respec save web >/dev/null </dev/null
+  check "a web app's address is kept apart from its command" "$(jq -c '.windows[0] | [.command, .url]' "$folder/web.json")" '["omarchy-launch-webapp","https://a.test/x;touch$IFS$PWNED;"]'
+  reboot
+  respec launch web </dev/null; status=$?
+  check "it is opened as an address, not run" "$status $(grep -cF 'webapp <https://a.test/x;touch$IFS$PWNED;>' "$LOG") $(ls "$PWNED" 2>/dev/null)" "0 1 "
+
+  # The same from a loadout saved before the two were kept apart.
+  rm -f "$PWNED"
+  jq '.windows[0] |= (.command += " " + .url | del(.url))' "$folder/web.json" >"$folder/older.json"
+  reboot; : >"$LOG"
+  respec launch older </dev/null; status=$?
+  check "nor from an older loadout" "$status $(grep -cF 'webapp <https://a.test/x;touch$IFS$PWNED;>' "$LOG") $(ls "$PWNED" 2>/dev/null)" "0 1 "
+
+  # Two web apps share a launcher, but are not the same app.
+  rm -f "$PWNED"; reboot
+  open_new fakebrowser -a chrome-one.test__-Default sleep 300
+  respec save one >/dev/null </dev/null
+  jq '.windows[0] |= (.url = "https://two.test/" | .class = "chrome-two.test__-Default")' "$folder/one.json" >"$folder/two.json"
+  echo chrome-two.test__-Default >"$LOG.class"
+  respec launch two </dev/null
+  check "one web app is not taken for another" "$(classes)" '["chrome-two.test__-Default"]'
+
+  # An address that is not one falls back to the program that is running.
+  reboot
+  open_new fakebrowser -a 'chrome-a.test__$(touch ${PWNED})-Default' sleep 300
+  respec save odd >/dev/null </dev/null
+  check "what is not an address is not taken for one" "$(jq -c '.windows[0] | has("url")' "$folder/odd.json")" "false"
+  reboot
+  respec launch odd </dev/null
+  check "and is not run either" "$(classes | jq length) $(ls "$PWNED" 2>/dev/null)" "1 "
+
+  # Live state needs a folder of our own.
+  check "it does not fall back to a shared folder" "$(env -u XDG_RUNTIME_DIR UID= bash -c 'unset XDG_RUNTIME_DIR; "$0" list' "$ROOT/bin/respec" >/dev/null 2>&1; ls -d /tmp/omarchy-loadout 2>/dev/null)" ""
+  shared="$TMP/shared"; mkdir -m 777 "$shared"; chmod 777 "$shared"
+  check "nor use one that others can write to" "$(XDG_RUNTIME_DIR="$shared" respec list >/dev/null 2>&1; echo $?) $(ls "$shared")" "1 "
+  mkdir -m 700 "$TMP/private" "$TMP/elsewhere"; ln -s "$TMP/elsewhere" "$TMP/private/omarchy-loadout"
+  check "nor follow a link out of it" "$(XDG_RUNTIME_DIR="$TMP/private" respec list >/dev/null 2>&1; echo $?) $(ls "$TMP/elsewhere")" "1 "
+
+  # A file waiting under the name a temporary one used to get.
+  echo mine >"$TMP/victim"; ln -s "$TMP/victim" "$folder/again.json.tmp"
+  respec save again >/dev/null </dev/null
+  check "temporary files have names of their own" "$(cat "$TMP/victim") $(jq '.windows | length' "$folder/again.json")" "mine 1"
+  check "and none are left behind" "$(find "$folder" "$XDG_STATE_HOME" -name '*.json.*' ! -name again.json.tmp)" ""
 }
 
 # Installed as a plugin, the picker is opened by its path, not found on the PATH.
