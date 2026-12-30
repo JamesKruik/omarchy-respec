@@ -2,9 +2,13 @@
 
 **Switch your whole desktop between projects.**
 
+![Switching from a website project to a novel and back: the same windows return to the same places, still running](preview.gif)
+
 Create-a-class for your [Omarchy](https://omarchy.org) desktop. Arrange your windows for a task, save them as a loadout, and pick it from a TUI to get them all back: after a reboot, or when switching from one project to another.
 
 A loadout holds each window's app, workspace, tile position and size, and floating, pinned or fullscreen state. For terminals it also holds the folder and the program that was running; for browsers, the pages you choose.
+
+The picker shows what is in each loadout before you launch it:
 
 ![The picker, with a preview of the coding loadout](preview.png)
 
