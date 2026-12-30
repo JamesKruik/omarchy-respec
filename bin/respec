@@ -1,0 +1,1185 @@
+#!/bin/bash
+
+# omarchy:summary=Save the desktop as a named loadout, and switch between loadouts
+# omarchy:group=respec
+# omarchy:name=
+# omarchy:subcommand=launch <name> — Switch to a loadout, hiding the open windows until you switch back
+# omarchy:subcommand=save <name> — Save the open windows as a loadout
+# omarchy:subcommand=edit <name> — Change what a loadout opens
+# omarchy:subcommand=rename <name> <new-name> — Rename a loadout
+# omarchy:subcommand=delete <name> — Delete a loadout
+# omarchy:subcommand=show <name> — Draw a loadout's workspaces
+# omarchy:subcommand=list — List loadouts
+# omarchy:subcommand=defaults — Add back the loadouts that come with this tool
+# omarchy:subcommand=offer-restore — Ask whether to reopen the last loadout, for running at login
+
+# Switching never closes a window. The windows of the loadout being left wait,
+# still running, on a hidden special workspace, and come back when it is
+# launched again. One that the next loadout also has moves over to it, rather
+# than being opened twice. Windows that belong to no loadout go to "unsaved", which is
+# also written to disk so it can be reopened after a reboot.
+
+set -o pipefail
+umask 077
+
+UNSAVED="unsaved"
+PARKING="special:loadouts"
+STAGING="special:loadout-staging"
+PICKER_TITLE="respec"
+
+SELF=$(realpath "${BASH_SOURCE[0]}")
+LOADOUTS_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/loadouts"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/loadouts"
+# Which ten workspaces Omarchy gives each monitor.
+MONITOR_BLOCKS="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/monitors/workspaces"
+# Window addresses only mean something to the Hyprland that issued them. The
+# folder keeps its name from before the rename, so hidden windows are still found.
+LIVE_DIR="${XDG_RUNTIME_DIR:-/tmp}/omarchy-loadout/${HYPRLAND_INSTANCE_SIGNATURE:-none}"
+mkdir -p "$LOADOUTS_DIR" "$STATE_DIR" "$LIVE_DIR"
+
+fail() {
+  echo "respec: $1" >&2
+  # Launched from the picker there is no terminal left to read this in.
+  [[ -t 2 ]] || omarchy-notification-send -u critical -g 󱂬 "Respec" "$1" >/dev/null 2>&1
+  exit 1
+}
+
+loadout_file() {
+  if [[ $1 == "$UNSAVED" ]]; then
+    echo "$STATE_DIR/$UNSAVED.json"
+  else
+    echo "$LOADOUTS_DIR/$1.json"
+  fi
+}
+
+require_name() {
+  [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9\ _-]*$ ]] || fail "Use letters, numbers, spaces, - and _ in a loadout name"
+}
+
+require_loadout() {
+  require_name "$1"
+  [[ -f $(loadout_file "$1") ]] || fail "No loadout named '$1'"
+}
+
+require_saved_loadout() {
+  [[ $1 != "$UNSAVED" ]] || fail "'$UNSAVED' is managed for you; launch it, then save it under a name"
+  require_loadout "$1"
+}
+
+active_loadout() {
+  local name=""
+  [[ -f $LIVE_DIR/active ]] && read -r name <"$LIVE_DIR/active"
+  echo "${name:-$UNSAVED}"
+}
+
+# The last one is also kept on disk, for offer_restore to find after a reboot.
+set_active() {
+  echo "$1" >"$LIVE_DIR/active"
+  if [[ $1 == "$UNSAVED" ]]; then
+    rm -f "$STATE_DIR/last-active"
+  else
+    write_file "$STATE_DIR/last-active" <<<"$1"
+  fi
+}
+
+last_active() {
+  local name=""
+  [[ -f $STATE_DIR/last-active ]] && read -r name <"$STATE_DIR/last-active"
+  echo "$name"
+}
+
+loadout_names() {
+  local file
+  for file in "$LOADOUTS_DIR"/*.json; do
+    [[ -f $file ]] && basename "$file" .json
+  done
+}
+
+write_file() {
+  local file=$1
+  cat >"$file.tmp" && mv "$file.tmp" "$file"
+}
+
+# --- Hyprland ---------------------------------------------------------------
+
+dispatch() {
+  [[ $(hyprctl dispatch "hl.dsp.$1" 2>/dev/null) == "ok" ]]
+}
+
+move_to_workspace() {
+  dispatch "window.move({ workspace = \"$2\", follow = false, window = \"address:$1\" })"
+}
+
+# The picker's own window is never part of a loadout. TUI.float is the class
+# Omarchy floats, which keeps it from squeezing the tiles it is about to save.
+clients() {
+  hyprctl clients -j | jq -c --arg title "$PICKER_TITLE" 'map(select(.mapped and (.class == "TUI.float" and .title == $title | not)))'
+}
+
+# Each monitor's usable area in layout coordinates, without the bar.
+MONITOR_AREAS='map({
+  key: (.id | tostring),
+  value: (
+    (if (.transform // 0) % 2 == 1 then [.height, .width] else [.width, .height] end) as [$w, $h] |
+    [.x + .reserved[0], .y + .reserved[1],
+     $w / .scale - .reserved[0] - .reserved[2], $h / .scale - .reserved[1] - .reserved[3]]
+  )
+}) | from_entries'
+
+# The monitors plugged in, each with the name Omarchy knows it by: its make,
+# model and serial, as a dock can give it another connector every time. Two that
+# are the same are told apart by a number.
+monitors() {
+  hyprctl monitors -j | jq -c --rawfile blocks <(cat "$MONITOR_BLOCKS" 2>/dev/null) '
+    ($blocks | split("\n") | map(split("\t") | select(length == 3 and .[1] != "") |
+      { key: .[1], value: { block: (.[0] | tonumber), identity: .[2] } }) | from_entries) as $known |
+    map(. + { described: (if (.description // "") == "" then .name else .description end) }) |
+    group_by(.described) | map(sort_by(.name) | to_entries[] | .key as $i | .value |
+      . + { block: $known[.name].block,
+            identity: ($known[.name].identity // (.described + (if $i > 0 then " #\($i + 1)" else "" end))) })'
+}
+
+# Show a workspace on the monitor it was saved on. In a loadout from before
+# those were saved, that is the one Omarchy gives its number to. If it is not
+# plugged in, the workspace goes wherever Hyprland puts it.
+show_workspace() {
+  local loadout=$1 workspace=$2 monitor
+  monitor=$(jq -r --arg workspace "$workspace" --argjson monitors "$(monitors)" '
+    .monitors[$workspace] as $saved |
+    if $saved then first($monitors[] | select(.identity == $saved))
+    else ($workspace | tonumber? // empty) as $id |
+      first($monitors[] | select(.block != null and .block == (($id - 1) / 10 | floor)))
+    end | .name' <<<"$loadout")
+
+  if [[ -n $monitor ]]; then
+    # Focusing one that is on another monitor would go there instead.
+    if hyprctl workspaces -j | jq -e --arg name "${workspace#name:}" --arg monitor "$monitor" \
+      'any(.[]; .name == $name and .monitor != $monitor)' >/dev/null; then
+      dispatch "workspace.move({ workspace = \"$workspace\", monitor = \"$monitor\" })"
+    fi
+    dispatch "focus({ monitor = \"$monitor\" })"
+  fi
+  dispatch "focus({ workspace = \"$workspace\" })"
+}
+
+# --- Working out how to reopen a window -------------------------------------
+
+quote_command() {
+  local quoted
+  printf -v quoted '%q ' "$@"
+  echo "${quoted% }"
+}
+
+# The sessions a terminal started on its ptys, oldest first.
+terminal_sessions() {
+  local pid=$1 child stat session tty
+  while read -r child; do
+    read -r stat 2>/dev/null <"/proc/$child/stat" || continue
+    read -r _ _ _ session tty _ <<<"${stat##*) }"
+    (( session == child && tty != 0 )) && echo "$child"
+  done < <(cat "/proc/$pid"/task/*/children 2>/dev/null | tr ' ' '\n' | grep . | sort -n)
+}
+
+is_shell() {
+  [[ $(basename -- "${1#-}") =~ ^(bash|zsh|fish|sh|dash|nu)$ ]]
+}
+
+describe_terminal() {
+  local pid=$1 nth=$2 child stat foreground keep_shell=true command=""
+  local -a argv=()
+  child=$(terminal_sessions "$pid" | sed -n "$((nth + 1))p")
+  if [[ -z $child ]]; then
+    jq -nc --arg dir "$HOME" '{ kind: "terminal", dir: $dir, command: "", keep_shell: true }'
+    return
+  fi
+
+  read -r stat <"/proc/$child/stat"
+  read -r _ _ _ _ _ foreground _ <<<"${stat##*) }"
+  [[ -d /proc/$foreground ]] || foreground=$child
+  mapfile -d '' -t argv <"/proc/$foreground/cmdline"
+
+  if (( foreground == child )); then
+    if is_shell "${argv[0]}" && [[ " ${argv[*]} " != *" -c "* ]]; then
+      argv=()
+    else
+      # The terminal was opened on a program, so it closes along with it.
+      keep_shell=false
+    fi
+  fi
+
+  # A save typed into a terminal is not something to run again.
+  if (( ${#argv[@]} > 0 )) && [[ ${argv[0]##*/} != respec && ${argv[1]:-} != respec && ${argv[1]:-} != */respec ]]; then
+    command=$(quote_command "${argv[@]}")
+  fi
+
+  jq -nc --arg dir "$(readlink "/proc/$foreground/cwd" || echo "$HOME")" --arg command "$command" --argjson keep "$keep_shell" \
+    '{ kind: "terminal", dir: $dir, command: $command, keep_shell: $keep }'
+}
+
+# The desktop entry whose windows have this class.
+desktop_entry() {
+  local class=${1,,} dir file url id
+  local -a dirs files
+  IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+  for dir in "${dirs[@]}"; do
+    files=("$dir"/applications/*.desktop)
+    [[ -f ${files[0]} ]] || continue
+    for file in "${files[@]}"; do
+      id=${file##*/}
+      id=${id%.desktop}
+      [[ ${id,,} == "$class" ]] && { echo "$file"; return; }
+    done
+    file=$(grep -lixF -- "StartupWMClass=$1" "${files[@]}" 2>/dev/null | head -1)
+    [[ -n $file ]] && { echo "$file"; return; }
+
+    if [[ $class == chrome-* ]]; then
+      while IFS=: read -r file url; do
+        url=$(grep -oE 'https?://[^" ]+' <<<"$url" | head -1)
+        [[ $(omarchy-webapp-window-class "$url") == "$1" ]] && { echo "$file"; return; }
+      done < <(grep -H '^Exec=omarchy-launch-webapp ' "${files[@]}" 2>/dev/null)
+    fi
+  done
+  return 1
+}
+
+describe_app() {
+  local pid=$1 class=$2 entry exec_line address
+  local -a argv=()
+
+  if entry=$(desktop_entry "$class"); then
+    if grep -q '^Categories=.*WebBrowser' "$entry"; then
+      exec_line=$(sed -n 's/^Exec=//p' "$entry" | head -1)
+      jq -nc --arg command "${exec_line%% *} --new-window" '{ kind: "browser", command: $command, urls: [] }'
+    else
+      jq -nc --arg command "$(basename "$entry")" '{ kind: "app", command: $command }'
+    fi
+  elif [[ $class =~ ^chrome-(.+)__(.*)-(Default|Profile_[0-9]+)$ ]]; then
+    # A web app without a launcher: its class is the URL with / turned into _.
+    address="${BASH_REMATCH[1]}/${BASH_REMATCH[2]//_//}"
+    jq -nc --arg command "omarchy-launch-webapp https://$address" '{ kind: "app", command: $command }'
+  else
+    mapfile -d '' -t argv <"/proc/$pid/cmdline"
+    jq -nc --arg command "$(quote_command "${argv[@]}")" --arg dir "$(readlink "/proc/$pid/cwd" || echo "$HOME")" \
+      '{ kind: "app", command: $command, dir: $dir }'
+  fi
+}
+
+describe_window() {
+  local pid=$1 class=$2 nth=$3
+  case $(basename "$(readlink "/proc/$pid/exe")") in
+  foot | alacritty | kitty | ghostty) describe_terminal "$pid" "$nth" ;;
+  *) describe_app "$pid" "$class" ;;
+  esac
+}
+
+# Print the open windows as a loadout. Windows on special workspaces, such as
+# the scratchpad and minimized ones, are left out of it.
+capture() {
+  local all address state window info layout id layouts="{}" windows="[]"
+  local -A seen=()
+  all=$(clients) || return 1
+
+  # A fullscreen window reports the screen's size, not that of its tile.
+  local -a covered=()
+  mapfile -t covered < <(jq -r '.[] | select(.fullscreen > 0 and .workspace.id != 0 and (.workspace.name | startswith("special:") | not)) | "\(.address) \(.fullscreen)"' <<<"$all")
+  if (( ${#covered[@]} > 0 )); then
+    for state in "${covered[@]}"; do
+      dispatch "window.fullscreen_state({ internal = 0, client = 0, window = \"address:${state% *}\" })"
+    done
+    all=$(clients | jq -c --argjson before "$all" '($before | map({ key: .address, value: .fullscreen }) | from_entries) as $was | map(.fullscreen = ($was[.address] // 0))')
+    for state in "${covered[@]}"; do
+      dispatch "window.fullscreen_state({ internal = ${state#* }, client = ${state#* }, window = \"address:${state% *}\" })"
+    done
+  fi
+  all=$(jq -c 'map(select(.workspace.name | startswith("special:") | not))' <<<"$all")
+
+  while IFS= read -r window; do
+    [[ -n $window ]] || continue
+    local pid class
+    pid=$(jq -r .pid <<<"$window")
+    class=$(jq -r .initialClass <<<"$window")
+    info=$(describe_window "$pid" "$class" "${seen[$pid]:-0}")
+    seen[$pid]=$(( ${seen[$pid]:-0} + 1 ))
+    windows=$(jq -c --argjson window "$window" --argjson info "${info:-null}" '. + [
+      ($window | {
+        address, class: .initialClass, title,
+        workspace: (if .workspace.id > 0 then (.workspace.id | tostring) else "name:" + .workspace.name end),
+        monitor: (.monitor | tostring), at, size, floating, pinned, fullscreen
+      }) + ($info // {})
+    ]' <<<"$windows")
+  done < <(jq -c 'sort_by(.stableId)[]' <<<"$all")
+
+  while read -r id; do
+    [[ -n $id ]] || continue
+    layout=$(omarchy-hyprland-workspace-layout-current "$id" 2>/dev/null)
+    layouts=$(jq -c --arg id "$id" --arg layout "${layout:-dwindle}" '.[$id] = $layout' <<<"$layouts")
+  done < <(jq -r '[.[].workspace.id | select(. > 0)] | unique[]' <<<"$all")
+
+  # Positions are kept relative to the monitor they were on.
+  monitors | jq --argjson windows "$windows" --argjson layouts "$layouts" --argjson workspaces "$(hyprctl workspaces -j)" '
+    . as $monitors | ('"$MONITOR_AREAS"') as $areas | {
+      version: 1,
+      visible: ([$monitors | sort_by(.focused)[].activeWorkspace | if .id > 0 then (.id | tostring) else "name:" + .name end]),
+      layouts: $layouts,
+      monitors: (($monitors | map({ key: .name, value: .identity }) | from_entries) as $identities |
+        $workspaces | map(select((.name | startswith("special:") | not) and $identities[.monitor]) |
+          { key: (if .id > 0 then (.id | tostring) else "name:" + .name end), value: $identities[.monitor] }) | from_entries),
+      windows: ($windows | map(
+        ($areas[.monitor] // [0, 0, 1920, 1080]) as $area |
+        .at = [.at[0] - $area[0], .at[1] - $area[1]] | .area = $area[2:4] | del(.monitor)
+      ))
+    }'
+}
+
+# --- Rebuilding a workspace ---------------------------------------------------
+
+# Dwindle is a tree of splits, which its windows' positions give away: some
+# straight line always separates them in two, and so on within each half. This
+# prints the order to place windows in, which one each splits off from and on
+# which side, and the size of the half that stays.
+TILE_STEPS='
+  def end_of($axis): map(.at[$axis] + .size[$axis]) | max;
+  def box: . as $w | [0, 1] | map(. as $axis | ($w | end_of($axis)) - ($w | map(.at[$axis]) | min));
+  def cut:
+    . as $w |
+    first(
+      ([0, 1][] as $axis | ($w | sort_by(.at[$axis])) as $s |
+        range(1; $s | length) as $n |
+        select(($s[:$n] | end_of($axis)) <= $s[$n].at[$axis]) |
+        ($s[:$n] | box) as $a | ($s[$n:] | box) as $b |
+        # A new split is even already, and shares the gaps out evenly too.
+        { a: $s[:$n], b: $s[$n:], side: ["r", "d"][$axis],
+          size: (if ($a[$axis] - $b[$axis] | fabs) < 1 then null else $a end) }),
+      # Overlapping windows, such as a tab group, were never split by a line.
+      { a: .[:1], b: .[1:], side: "r", size: null }
+    );
+  def first_window: if length == 1 then .[0].address else (cut | .a | first_window) end;
+  def splits:
+    if length > 1 then
+      cut as $cut |
+      { window: ($cut.b | first_window), from: ($cut.a | first_window), side: $cut.side, size: $cut.size },
+      ($cut.a | splits), ($cut.b | splits)
+    else empty end;
+  if length > 0 then { window: first_window, from: "", side: "", size: null }, splits else empty end
+'
+
+place_tiled() {
+  local windows=$1 layout=$2 step window from side width height
+  [[ $windows != "[]" ]] || return 0
+  if [[ $layout == "scrolling" ]]; then
+    windows=$(jq -r 'sort_by(.at)[] | "\(.address) \(.size | map(round) | join(" "))"' <<<"$windows")
+    while read -r window _; do
+      move_to_workspace "$window" "$WORKSPACE"
+      dispatch "focus({ window = \"address:$window\" })"
+    done <<<"$windows"
+    # A column that is alone fills the screen whatever its width, so widths
+    # can only be set once all of them are there.
+    while read -r window width height; do
+      dispatch "window.resize({ window = \"address:$window\", x = $width, y = $height })"
+    done <<<"$windows"
+    return
+  fi
+
+  while read -r window from side width height; do
+    if [[ $from != "-" ]]; then
+      dispatch "focus({ window = \"address:$from\" })"
+      dispatch "layout(\"preselect $side\")"
+    fi
+    move_to_workspace "$window" "$WORKSPACE"
+    if [[ -n $width ]]; then
+      dispatch "window.resize({ window = \"address:$from\", x = $width, y = $height })"
+    fi
+  done < <(jq -r "$TILE_STEPS"' | "\(.window) \(if .from == "" then "-" else .from end) \(if .side == "" then "-" else .side end) \((.size // []) | map(round) | join(" "))"' <<<"$windows")
+}
+
+place_floating() {
+  local window x y width height pinned
+  while read -r window x y width height pinned; do
+    move_to_workspace "$window" "$WORKSPACE"
+    dispatch "window.float({ window = \"address:$window\", action = \"on\" })"
+    # Resizing keeps the center in place, so it goes before moving.
+    dispatch "window.resize({ window = \"address:$window\", x = $width, y = $height })"
+    dispatch "window.move({ window = \"address:$window\", x = $x, y = $y })"
+    [[ $pinned == "true" ]] && dispatch "window.pin({ window = \"address:$window\", action = \"on\" })"
+  done < <(jq -r --argjson area "$AREA" '.[] | "\(.address) \([.at[0] + $area[0], .at[1] + $area[1], .size[]] | map(round) | join(" ")) \(.pinned)"' <<<"$1")
+}
+
+build_workspace() {
+  local loadout=$1 windows layout address state
+  WORKSPACE=$2
+  show_workspace "$loadout" "$WORKSPACE"
+
+  AREA=$(hyprctl monitors -j | jq -c '(first(.[] | select(.focused)) | .id | tostring) as $id | ('"$MONITOR_AREAS"')[$id]')
+  # Scaled to fit, as the monitor may not be the one it was saved on.
+  windows=$(jq -c --arg workspace "$WORKSPACE" --argjson area "$AREA" '
+    [.windows[] | select(.workspace == $workspace) |
+      ($area[2] / .area[0]) as $x | ($area[3] / .area[1]) as $y |
+      .at = [.at[0] * $x, .at[1] * $y] | .size = [.size[0] * $x, .size[1] * $y]]' <<<"$loadout")
+
+  layout=$(jq -r --arg workspace "$WORKSPACE" '.layouts[$workspace] // empty' <<<"$loadout")
+  if [[ -n $layout && $(omarchy-hyprland-workspace-layout-current "$WORKSPACE") != "$layout" ]]; then
+    omarchy-hyprland-workspace-layout-toggle "$layout" >/dev/null 2>&1
+  fi
+
+  while read -r address; do
+    dispatch "window.float({ window = \"address:$address\", action = \"off\" })"
+  done < <(jq -r '.[] | select(.floating | not) | .address' <<<"$windows")
+
+  place_tiled "$(jq -c 'map(select(.floating | not))' <<<"$windows")" "$layout"
+  place_floating "$(jq -c 'map(select(.floating))' <<<"$windows")"
+
+  while read -r address state; do
+    dispatch "window.fullscreen_state({ internal = $state, client = $state, window = \"address:$address\" })"
+  done < <(jq -r '.[] | select(.fullscreen > 0) | "\(.address) \(.fullscreen)"' <<<"$windows")
+}
+
+# --- Opening windows ----------------------------------------------------------
+
+# Sets STARTED to the process, which lasts as long as the app it becomes.
+start_window() {
+  local window=$1 kind command dir class keep_shell shell=${SHELL:-/bin/bash}
+  local -a urls=() args=()
+  kind=$(jq -r .kind <<<"$window")
+  command=$(jq -r '.command // ""' <<<"$window")
+  dir=$(jq -r '.dir // ""' <<<"$window")
+  class=$(jq -r .class <<<"$window")
+  [[ -d $dir ]] || dir=$HOME
+
+  # 9 is the launch lock, which an app would hold for as long as it runs.
+  case $kind in
+  terminal)
+    # Plain terminals keep their own class, which may not be the one of the
+    # terminal that is the default now.
+    [[ $class == org.omarchy.* ]] && args+=("--app-id=$class")
+    keep_shell=$(jq -r '.keep_shell' <<<"$window")
+    if [[ -n $command && $keep_shell == "true" ]]; then
+      args+=(-e "$shell" -ic "$command; exec $shell")
+    elif [[ -n $command ]]; then
+      args+=(-e bash -c "exec $command")
+    fi
+    setsid omarchy-launch-terminal --dir="$dir" "${args[@]}" &>/dev/null 9>&- &
+    STARTED=$!
+    ;;
+  browser)
+    mapfile -t urls < <(jq -r '.urls[]?' <<<"$window")
+    setsid uwsm-app -- bash -c "exec $command \"\$@\"" _ "${urls[@]}" &>/dev/null 9>&- &
+    STARTED=$!
+    ;;
+  *)
+    if [[ $command == *.desktop ]]; then
+      setsid uwsm-app -- "$command" &>/dev/null 9>&- &
+    else
+      (cd "$dir" && exec setsid uwsm-app -- bash -c "$command") &>/dev/null 9>&- &
+    fi
+    STARTED=$!
+    ;;
+  esac
+}
+
+# The classes a window may turn up with, in lowercase: the one it was saved
+# with, and any that another loadout has for the same app. A launcher's guess
+# can be wrong, or only differ in case, as with spotify and Spotify.
+window_classes() {
+  local -a files=()
+  mapfile -t files < <(find "$LOADOUTS_DIR" "$LIVE_DIR" -name '*.json')
+  # One unreadable loadout should not get in the way of opening another.
+  cat "${files[@]}" /dev/null | jq -nc --argjson window "$1" '
+    [$window.class, (try (inputs | .windows[]? |
+      select($window.kind != "terminal" and .kind == $window.kind and .command == $window.command) | .class) catch empty)] |
+    map(strings | ascii_downcase) | unique'
+}
+
+# Start a window's app and set FOUND to the address of the window it opens.
+# Apps are opened one at a time, as nothing else tells two terminals apart.
+open_window() {
+  local window=$1 claimed=$2 before classes single=false started exited="" now any existing
+  FOUND=""
+  classes=$(window_classes "$window")
+  # Web apps open another window each time, though their launcher exits at once.
+  [[ $(jq -r '"\(.kind) \(.class)"' <<<"$window") == "app "* && $classes != *'"chrome-'* ]] && single=true
+  before=$(clients | jq -c 'map(.address)')
+  start_window "$window"
+  started=${EPOCHREALTIME/[.,]/}
+
+  while true; do
+    sleep 0.05
+    now=$(( (${EPOCHREALTIME/[.,]/} - started) / 1000 ))
+    (( now < 20000 )) || return 1
+    [[ -n $exited ]] || kill -0 "$STARTED" 2>/dev/null || exited=$now
+
+    # A new window of the right class, any new window, and one already open.
+    IFS=' ' read -r FOUND any existing < <(clients | jq -r --argjson classes "$classes" --argjson before "$before" --argjson claimed "$claimed" '
+      def named: .initialClass | ascii_downcase | IN($classes[]);
+      map(select(.address | IN($before[]) | not)) as $new |
+      [first($new[] | select(named)), "-"][0] as $a |
+      [first($new[]), "-"][0] as $b |
+      [first(.[] | select(named and (.address | IN($claimed[]) | not))), "-"][0] as $c |
+      [$a, $b, $c] | map(.address? // "-") | join(" ")')
+    [[ $FOUND == "-" ]] && FOUND=""
+
+    # Some apps name their window differently than when it was saved.
+    if [[ -z $FOUND && $any != "-" ]] && (( now >= 3000 )); then
+      FOUND=$any
+    fi
+    # Apps that only ever have one window bring that one, from whichever
+    # loadout it is in. Their second process exits once it has told the first.
+    if [[ -z $FOUND && $existing != "-" ]]; then
+      if [[ $single == "true" && -n $exited ]] && (( now >= exited + 1500 )); then
+        FOUND=$existing
+      elif [[ $(jq -r .kind <<<"$window") == "app" ]] && (( now >= 5000 )); then
+        FOUND=$existing
+      fi
+    fi
+    [[ -n $FOUND ]] && return 0
+  done
+}
+
+# A launcher does not always name the class its window ends up with, and that is
+# what the window is recognized by from then on.
+learn_class() {
+  local file class
+  file=$(loadout_file "$1")
+  class=$(clients | jq -r --arg address "$3" '.[] | select(.address == $address) | .initialClass')
+  [[ -n $class && $class != "$(jq -r .class <<<"$2")" ]] || return 0
+  jq --argjson window "$2" --arg class "$class" \
+    '.windows |= map(if [.class, .command, .workspace, .at] == ($window | [.class, .command, .workspace, .at]) then .class = $class else . end)' "$file" | write_file "$file"
+}
+
+stage_window() {
+  dispatch "window.pin({ window = \"address:$1\", action = \"off\" })"
+  dispatch "window.fullscreen_state({ internal = 0, client = 0, window = \"address:$1\" })"
+  move_to_workspace "$1" "$2"
+}
+
+stage_all() {
+  local address
+  while read -r address; do
+    stage_window "$address" "$2"
+  done < <(jq -r '.windows[].address' <<<"$1")
+}
+
+# Whether the written unsaved loadout still has windows from before a reboot
+# that this session has not taken over yet.
+unsaved_from_before() {
+  local file
+  file=$(loadout_file "$UNSAVED")
+  [[ ! -f $LIVE_DIR/unsaved-loaded && -f $file ]] && jq -e '.windows | length > 0' "$file" &>/dev/null
+}
+
+# Add windows to the unsaved loadout, both the running and the written one.
+add_to_unsaved() {
+  local added=$1
+  (( $(jq '.windows | length' <<<"$added") > 0 )) || return 0
+  if unsaved_from_before; then
+    # An app that starts at every login is not kept once more each time.
+    jq --argjson added "$added" '
+      def same: [.kind, .class, .command, .dir];
+      .windows = reduce $added.windows[] as $new (.windows;
+        (map(same) | index([$new | same])) as $i |
+        if $i == null then . else del(.[$i]) end)' "$(loadout_file "$UNSAVED")" | write_file "$LIVE_DIR/$UNSAVED.json"
+  fi
+  touch "$LIVE_DIR/unsaved-loaded"
+  if [[ -f $LIVE_DIR/$UNSAVED.json ]]; then
+    added=$(jq -s '(.[1].windows | map(.address)) as $new |
+      .[0] * { layouts: (.[1].layouts + .[0].layouts), monitors: ((.[1].monitors // {}) + .[0].monitors) } |
+      .windows = (.windows | map(select(.address | IN($new[]) | not)))' "$LIVE_DIR/$UNSAVED.json" - <<<"$added" |
+      jq --argjson added "$added" '.windows += $added.windows')
+  fi
+  write_file "$LIVE_DIR/$UNSAVED.json" <<<"$added"
+  jq 'del(.windows[].address)' <<<"$added" | write_file "$(loadout_file "$UNSAVED")"
+}
+
+# Pair a saved loadout with windows that are already open: the same program in
+# the same folder first, then anything of the same class.
+MATCH_WINDOWS='
+  { saved: .windows, open: $open.windows } |
+  reduce range(.saved | length) as $i (.;
+    .saved[$i] as $want |
+    ([.open | to_entries[] | select(.value | [.class, .command, .dir] == ($want | [.class, .command, .dir])) | .key] | first) as $k |
+    if $k == null then . else .saved[$i].address = .open[$k].address | del(.open[$k]) end) |
+  reduce range(.saved | length) as $i (.;
+    if .saved[$i].address then . else
+      (.saved[$i].class | ascii_downcase) as $class |
+      ([.open | to_entries[] | select((.value.class | ascii_downcase) == $class) | .key] | first) as $k |
+      if $k == null then . else .saved[$i].address = .open[$k].address | del(.open[$k]) end
+    end)
+'
+
+# Give the windows a loadout still misses the ones that are open in another, so
+# that they move over instead of being opened twice. $known is every loadout,
+# saved and running, and $open the hidden windows with the pages they began on.
+REUSE_WINDOWS='
+  def lower: (. // "") | ascii_downcase;
+  # Typed as claude, but running as /usr/lib/claude-code/claude.
+  def program: (. // "") | split(" ") | if length > 0 then .[0] |= (split("/") | last) else . end;
+  def same_app($w): (.class | lower) as $class |
+    $class == ($w.class | lower) or
+    any($known[]; .kind == $w.kind and .command == $w.command and (.class | lower) == $class);
+  def exact($w): .kind == $w.kind and (
+    if .kind == "terminal" then .class == $w.class and .dir == $w.dir and (.command | program) == ($w.command | program)
+    elif .kind == "browser" then same_app($w) and .pages == ($w.urls // [])
+    else same_app($w) or .command == $w.command end);
+  # Any browser window will do when no pages were asked for.
+  def close($w): .kind == "browser" and $w.kind == "browser" and ($w.urls // []) == [] and same_app($w);
+  def take(matches):
+    reduce range(.windows | length) as $i (.;
+      if .windows[$i].address then . else
+        [.windows[].address // empty] as $claimed |
+        first((.windows[$i] as $w | $open[] | select(.address | IN($claimed[]) | not) | select({ $w, o: . } | matches) | .address), null) as $address |
+        if $address then .windows[$i] += { address: $address, reused: true } else . end
+      end);
+  take(.w as $w | .o | exact($w)) | take(.w as $w | .o | close($w))
+'
+
+# $2 is what was just on the screen, which may not be in a file yet.
+reuse_windows() {
+  local loadout=$1 current=$2 known open file pages
+  pages=$(cat "$LIVE_DIR/pages" 2>/dev/null | jq -sc 'add // {}')
+  known=$(
+    for file in "$LIVE_DIR"/*.json "$LOADOUTS_DIR"/*.json; do
+      [[ -f $file ]] && jq -c '.windows[]?' "$file" 2>/dev/null
+    done | jq -sc --argjson current "$current" '$current.windows + .'
+  )
+  open=$(clients | jq -c --arg parking "$PARKING" --argjson known "$known" --argjson pages "$pages" '
+    ($known | map(select(.address)) | reverse | map({ key: .address, value: . }) | from_entries) as $described |
+    map(select(.workspace.name == $parking and $described[.address]) |
+      $described[.address] + { class: .initialClass, pages: ($pages[.stableId | tostring] // []) })')
+  jq -c --argjson known "$known" --argjson open "$open" "$REUSE_WINDOWS" <<<"$loadout"
+}
+
+# Hyprland cannot say which pages a browser window was opened on.
+remember_pages() {
+  clients | jq -c --arg address "$2" --argjson window "$1" \
+    '.[] | select(.address == $address and ($window.urls // []) != []) | { (.stableId | tostring): $window.urls }' >>"$LIVE_DIR/pages"
+}
+
+# --- Default loadouts ---------------------------------------------------------
+
+# name, workspace, app, then x, y, width and height in percent of the screen,
+# and for a browser the page it opens. Apps that are not installed are left
+# out, and the rest of their workspace fills the space.
+DEFAULT_LOADOUTS='
+coding         1  editor    0   0  50  100
+coding         1  agent     50  0  50  100
+coding         2  music     0   0  100 100
+coding         3  browser   0   0  100 100 https://github.com
+writing        1  writer    0   0  50  100
+writing        1  browser   50  0  50  100
+writing        2  notes     0   0  100 100
+writing        3  music     0   0  100 100
+research       1  browser   0   0  50  100
+research       1  notes     50  0  50  100
+research       2  agent     0   0  100 100
+communication  1  mail      0   0  50  100
+communication  1  calendar  50  0  50  100
+communication  2  discord   0   0  50  100
+communication  2  whatsapp  50  0  50  100
+relax          1  youtube   0   0  100 100
+relax          2  music     0   0  50  100
+relax          2  discord   50  0  50  100
+'
+
+terminal_window() {
+  local class
+  class=$(omarchy-default-terminal)
+  case $class in
+  alacritty) class="Alacritty" ;;
+  ghostty) class="com.mitchellh.ghostty" ;;
+  esac
+  jq -nc --arg class "${class:-foot}" --arg command "$1" --arg dir "$HOME" \
+    '{ kind: "terminal", class: $class, command: $command, dir: $dir, keep_shell: true }'
+}
+
+# The first of these desktop entries that is installed.
+desktop_window() {
+  local id dir class
+  local -a dirs
+  IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for id in "$@"; do
+    for dir in "${dirs[@]}"; do
+      [[ -f $dir/applications/$id.desktop ]] || continue
+      class=$(sed -n 's/^StartupWMClass=//p' "$dir/applications/$id.desktop" | head -1)
+      jq -nc --arg class "${class:-$id}" --arg command "$id.desktop" '{ kind: "app", class: $class, command: $command }'
+      return
+    done
+  done
+  return 1
+}
+
+webapp_window() {
+  jq -nc --arg class "$(omarchy-webapp-window-class "$1")" --arg command "omarchy-launch-webapp $1" '{ kind: "app", class: $class, command: $command }'
+}
+
+editor_window() {
+  local editor
+  editor=$(omarchy-default-editor)
+  case $editor in
+  code) desktop_window com.microsoft.VSCode code visual-studio-code && return ;;
+  nvim | vim | vi | nano | micro | hx | helix | fresh) terminal_window "$editor"; return ;;
+  esac
+  jq -nc --arg class "$editor" '{ kind: "app", class: $class, command: "omarchy-launch-editor" }'
+}
+
+agent_window() {
+  local agent
+  agent=$(omarchy-default-agent)
+  # Without an agent it is a terminal, which coding wants anyway.
+  type -P "${agent:-claude}" >/dev/null && terminal_window "${agent:-claude}" || terminal_window ""
+}
+
+browser_window() {
+  local id entry
+  id=$(omarchy-cmd-default-browser)
+  entry=$(desktop_entry "${id%.desktop}") || return 1
+  jq -nc --arg class "${id%.desktop}" --arg command "$(sed -n 's/^Exec=//p' "$entry" | head -1 | cut -d' ' -f1) --new-window" --arg url "$1" \
+    '{ kind: "browser", class: $class, command: $command, urls: [$url | select(. != "")] }'
+}
+
+default_window() {
+  case $1 in
+  editor) editor_window ;;
+  agent) agent_window ;;
+  browser) browser_window "$2" ;;
+  music) desktop_window spotify || webapp_window https://open.spotify.com/ ;;
+  writer) desktop_window libreoffice-writer ;;
+  notes) desktop_window obsidian ;;
+  mail) webapp_window https://mail.google.com/ ;;
+  calendar) webapp_window https://calendar.google.com/ ;;
+  discord) webapp_window https://discord.com/channels/@me ;;
+  whatsapp) webapp_window https://web.whatsapp.com/ ;;
+  youtube) webapp_window https://youtube.com/ ;;
+  esac
+}
+
+# Written as ordinary loadouts, to be changed or deleted like any other. One
+# that already has the name is left alone.
+defaults() {
+  local name workspace app x y width height url info file
+  local -A added=()
+  while read -r name workspace app x y width height url; do
+    [[ -n $name ]] || continue
+    file=$(loadout_file "$name")
+    if [[ -z ${added[$name]:-} ]]; then
+      [[ -f $file ]] && continue
+      added[$name]='{ "version": 1, "visible": ["1"], "layouts": {}, "windows": [] }'
+    fi
+    info=$(default_window "$app" "$url") || continue
+    added[$name]=$(jq --argjson info "$info" --arg app "$app" --arg workspace "$workspace" \
+      --argjson at "[$x, $y]" --argjson size "[$width, $height]" '.windows += [$info + {
+        title: $app, workspace: $workspace, at: $at, size: $size, area: [100, 100],
+        floating: false, pinned: false, fullscreen: 0
+      }]' <<<"${added[$name]}")
+  done <<<"$DEFAULT_LOADOUTS"
+
+  for name in "${!added[@]}"; do
+    write_file "$(loadout_file "$name")" <<<"${added[$name]}"
+  done
+  # Only offered once, so a deleted one stays deleted.
+  touch "$STATE_DIR/defaults-added"
+}
+
+# --- Commands -----------------------------------------------------------------
+
+restore_after_launch() {
+  local address current special
+  # Whatever an interrupted launch left hidden goes where it can be seen.
+  current=$(hyprctl activeworkspace -j | jq -r '.id')
+  while read -r address; do
+    [[ -n $address ]] && move_to_workspace "$address" "$current"
+  done < <(hyprctl clients -j | jq -r --arg staging "$STAGING" '.[] | select(.workspace.name == $staging) | .address')
+
+  # An app that asked for focus while hidden brings its workspace into view.
+  while read -r special; do
+    [[ -n $special ]] && dispatch "workspace.toggle_special(\"${special#special:}\")"
+  done < <(hyprctl monitors -j | jq -r '.[].specialWorkspace.name | select(startswith("special:loadout"))')
+
+  hyprctl eval "hl.config({ cursor = { no_warps = $NO_WARPS } })" >/dev/null
+}
+
+launch() {
+  local name=$1 current active loadout count index window address claimed workspace
+  local -a missing=()
+  require_loadout "$name"
+
+  exec 9>"$LIVE_DIR/lock"
+  flock -n 9 || fail "Another loadout is still opening"
+
+  NO_WARPS=$(hyprctl getoption cursor:no_warps -j | jq -r '.bool // (.int == 1)')
+  trap restore_after_launch EXIT
+  hyprctl eval 'hl.config({ cursor = { no_warps = true } })' >/dev/null
+
+  active=$(active_loadout)
+  current=$(capture) || fail "Could not read the open windows"
+  loadout=$(<"$(loadout_file "$name")")
+
+  if [[ $active == "$name" ]] && ! { [[ $name == "$UNSAVED" ]] && unsaved_from_before; }; then
+    # Already here, so put it back the way it was saved. What was opened since
+    # is not part of it.
+    if [[ $name == "$UNSAVED" ]]; then
+      echo "Already on $UNSAVED"
+      return 0
+    fi
+    window=$(jq -c --argjson open "$current" "$MATCH_WINDOWS" <<<"$loadout")
+    loadout=$(jq -c --argjson matched "$window" '.windows = $matched.saved' <<<"$loadout")
+    stage_all "$loadout" "$STAGING"
+    current=$(jq -c --argjson matched "$window" '.windows = $matched.open' <<<"$current")
+    stage_all "$current" "$PARKING"
+    add_to_unsaved "$current"
+  else
+    if [[ $active == "$UNSAVED" ]]; then
+      rm -f "$LIVE_DIR/$UNSAVED.json"
+      add_to_unsaved "$current"
+    else
+      write_file "$LIVE_DIR/$active.json" <<<"$current"
+    fi
+    stage_all "$current" "$PARKING"
+    # Left running earlier in this session: as it was then, not as saved.
+    [[ -f $LIVE_DIR/$name.json ]] && loadout=$(<"$LIVE_DIR/$name.json")
+  fi
+
+  set_active "$name"
+  [[ $name != "$UNSAVED" ]] || touch "$LIVE_DIR/unsaved-loaded"
+
+  count=$(jq '.windows | length' <<<"$loadout")
+  # Windows still open are spoken for before any app is started.
+  loadout=$(jq -c --argjson open "$(clients | jq -c 'map(.address)')" \
+    '.windows |= map(if .address and (.address | IN($open[])) then . else del(.address) end)' <<<"$loadout")
+  loadout=$(reuse_windows "$loadout" "$current")
+
+  for (( index = 0; index < count; index++ )); do
+    window=$(jq -c ".windows[$index]" <<<"$loadout")
+    address=$(jq -r '.address // empty' <<<"$window")
+    if [[ -z $address ]]; then
+      claimed=$(jq -c '[.windows[].address // empty]' <<<"$loadout")
+      if open_window "$window" "$claimed"; then
+        address=$FOUND
+        learn_class "$name" "$window" "$address"
+        [[ $(jq -r .kind <<<"$window") != "browser" ]] || remember_pages "$window" "$address"
+        loadout=$(jq -c --arg address "$address" ".windows[$index].address = \$address" <<<"$loadout")
+      else
+        missing+=("$(jq -r '.class' <<<"$window")")
+        continue
+      fi
+    elif [[ $(jq -r '.reused and .kind != "terminal"' <<<"$window") == "true" ]]; then
+      learn_class "$name" "$window" "$address"
+    fi
+    stage_window "$address" "$STAGING"
+  done
+  loadout=$(jq -c '.windows |= map(select(.address))' <<<"$loadout")
+
+  while read -r workspace; do
+    [[ -n $workspace ]] && build_workspace "$loadout" "$workspace"
+  done < <(jq -r '[.windows[].workspace] | unique[]' <<<"$loadout")
+
+  while read -r workspace; do
+    show_workspace "$loadout" "$workspace"
+  done < <(jq -r '.visible[]' <<<"$loadout")
+  # The other monitors show what they did, but work always starts here.
+  show_workspace "$loadout" 1
+
+  rm -f "$LIVE_DIR/$name.json"
+
+  if (( ${#missing[@]} > 0 )); then
+    fail "$name opened without: $(IFS=,; echo "${missing[*]}")"
+  fi
+}
+
+# Let the programs and pages a loadout will open be checked before it is kept.
+review() {
+  local loadout=$1 picks index label urls
+  local -a commands=() browsers=()
+  mapfile -t commands < <(jq -r '.windows | to_entries[] | select(.value.kind == "terminal" and .value.command != "") | "\(.key + 1). \(.value.command)  (\(.value.dir))"' <<<"$loadout")
+
+  if (( ${#commands[@]} > 0 )); then
+    picks=$(printf '%s\n' "${commands[@]}" |
+      gum choose --no-limit --selected='*' --header="Start these again in their terminals? Unselected ones open a shell. (x or tab toggles)") || return 1
+    loadout=$(jq --arg picks "$picks" '($picks | split("\n") | map(split(".")[0])) as $keep |
+      .windows |= (to_entries | map(
+        if .value.kind == "terminal" and ((.key + 1 | tostring) | IN($keep[]) | not)
+        then .value.command = "" | .value.keep_shell = true else . end | .value))' <<<"$loadout")
+  fi
+
+  mapfile -t browsers < <(jq -r '.windows | to_entries[] | select(.value.kind == "browser") | "\(.key) Workspace \(.value.workspace): \(.value.title)"' <<<"$loadout")
+  for label in "${browsers[@]}"; do
+    index=${label%% *}
+    urls=$(jq -r ".windows[$index].urls | join(\" \")" <<<"$loadout")
+    urls=$(gum input --width=0 --header="${label#* }" --placeholder="Pages to open, separated by spaces (empty for a new tab)" --value="$urls") || return 1
+    loadout=$(jq --arg urls "$urls" ".windows[$index].urls = (\$urls | split(\" \") | map(select(. != \"\")))" <<<"$loadout")
+  done
+
+  REVIEWED=$loadout
+}
+
+save() {
+  local name=$1 file loadout
+  require_name "$name"
+  [[ $name != "$UNSAVED" ]] || fail "'$UNSAVED' is managed for you; pick another name"
+  file=$(loadout_file "$name")
+
+  loadout=$(capture) || fail "Could not read the open windows"
+  (( $(jq '.windows | length' <<<"$loadout") > 0 )) || fail "There are no open windows to save"
+  loadout=$(jq 'del(.windows[].address)' <<<"$loadout")
+
+  if [[ -f $file ]]; then
+    if [[ -t 0 && -t 1 ]]; then
+      gum confirm "Replace the loadout '$name'?" || return 1
+    fi
+    # Hyprland cannot say which pages a browser shows, so keep those entered
+    # last time.
+    loadout=$(jq --slurpfile old "$file" '
+      [$old[0].windows[] | select(.kind == "browser")] as $browsers |
+      reduce ([.windows | to_entries[] | select(.value.kind == "browser") | .key] | to_entries[]) as $b (.;
+        .windows[$b.value].urls = ($browsers[$b.key].urls // []))' <<<"$loadout")
+  fi
+
+  if [[ -t 0 && -t 1 ]]; then
+    review "$loadout" || return 1
+    loadout=$REVIEWED
+  fi
+
+  write_file "$file" <<<"$loadout"
+  # An older set of windows running under this name is not this loadout.
+  [[ $(active_loadout) == "$name" ]] || release "$name"
+  set_active "$name"
+  echo "Saved $name: $(jq -r '.windows | length | "\(.) window\(if . == 1 then "" else "s" end)"' <<<"$loadout")"
+}
+
+# Hand the hidden windows of a loadout that is going away to unsaved, so they
+# are not left running where nothing can reach them.
+release() {
+  local live="$LIVE_DIR/$1.json"
+  [[ -f $live ]] || return 0
+  add_to_unsaved "$(jq -c --argjson open "$(clients | jq -c 'map(.address)')" '.windows |= map(select(.address | IN($open[])))' "$live")"
+  rm -f "$live"
+}
+
+delete() {
+  require_saved_loadout "$1"
+  if [[ -t 0 && -t 1 ]]; then
+    gum confirm "Delete the loadout '$1'? Its open windows are kept." || return 1
+  fi
+  release "$1"
+  rm -f "$(loadout_file "$1")"
+  [[ $(active_loadout) == "$1" ]] && rm -f "$LIVE_DIR/active"
+  [[ $(last_active) == "$1" ]] && rm -f "$STATE_DIR/last-active"
+  return 0
+}
+
+rename() {
+  local new=$2
+  require_saved_loadout "$1"
+  require_name "$new"
+  [[ $new != "$UNSAVED" && ! -f $(loadout_file "$new") ]] || fail "The name '$new' is taken"
+  mv "$(loadout_file "$1")" "$(loadout_file "$new")"
+  [[ -f $LIVE_DIR/$1.json ]] && mv "$LIVE_DIR/$1.json" "$LIVE_DIR/$new.json"
+  [[ $(active_loadout) == "$1" ]] && echo "$new" >"$LIVE_DIR/active"
+  [[ $(last_active) == "$1" ]] && write_file "$STATE_DIR/last-active" <<<"$new"
+  return 0
+}
+
+edit() {
+  local name=$1 file choice index window kind field value
+  require_saved_loadout "$name"
+  file=$(loadout_file "$name")
+
+  while true; do
+    choice=$( (jq -r '.windows | to_entries[] | "\(.key + 1). [\(.value.workspace)] \(.value.class)  \(.value | if .kind == "browser" then (.urls | join(" ")) else .command end)"' "$file"
+      echo "Edit as a file") | gum choose --header="$name: pick a window to change (esc when done)") || return 0
+
+    if [[ $choice == "Edit as a file" ]]; then
+      ${EDITOR:-nvim} "$file"
+      jq -e '.windows' "$file" >/dev/null || fail "$file is no longer valid JSON; fix it before launching"
+      continue
+    fi
+
+    index=$(( ${choice%%.*} - 1 ))
+    window=$(jq -c ".windows[$index]" "$file")
+    kind=$(jq -r .kind <<<"$window")
+    case $kind in
+    browser) field=$(gum choose Pages Command Workspace Remove) || continue ;;
+    terminal) field=$(gum choose Command Folder Workspace Remove) || continue ;;
+    *) field=$(gum choose Command Workspace Remove) || continue ;;
+    esac
+
+    case $field in
+    Pages)
+      value=$(gum input --width=0 --header="Pages to open, separated by spaces" --value="$(jq -r '.urls | join(" ")' <<<"$window")") || continue
+      jq --arg value "$value" ".windows[$index].urls = (\$value | split(\" \") | map(select(. != \"\")))" "$file" | write_file "$file"
+      ;;
+    Remove) jq "del(.windows[$index])" "$file" | write_file "$file" ;;
+    *)
+      field=${field,,}
+      [[ $field == "folder" ]] && field=dir
+      value=$(gum input --width=0 --header="${field^}" --value="$(jq -r --arg field "$field" '.[$field] // ""' <<<"$window")") || continue
+      jq --arg field "$field" --arg value "$value" ".windows[$index][\$field] = \$value" "$file" | write_file "$file"
+      ;;
+    esac
+  done
+}
+
+# Draw each workspace's windows as boxes, to scale.
+show() {
+  local file
+  require_loadout "$1"
+  file=$(loadout_file "$1")
+
+  jq -r '
+    def short: (if .kind == "terminal" and .command != "" then (.command | split(" ")[0] | split("/") | last) else .class end) | sub("^org\\.omarchy\\."; "");
+    def detail:
+      if .kind == "browser" then (.urls | join(" "))
+      elif .kind == "terminal" then "\(.dir)\(if .command != "" then " $ " + .command else "" end)"
+      else .command end;
+    (.windows | group_by(.workspace))[] |
+    "W\t\(.[0].workspace)",
+    (sort_by(.floating)[] | "B\t\([.at[0] / .area[0], .at[1] / .area[1], .size[0] / .area[0], .size[1] / .area[1]] | map(tostring) | join("\t"))\t\(short)"),
+    "D",
+    (.[] | "T\t\(short)\t\(detail)")
+  ' "$file" | awk -F'\t' '
+    function put(r, c, s) { if (r >= 0 && r < H && c >= 0 && c < W) cell[r, c] = s }
+    BEGIN { W = 44; H = 9 }
+    $1 == "W" { printf "Workspace %s\n", $2; for (r = 0; r < H; r++) for (c = 0; c < W; c++) cell[r, c] = " " }
+    $1 == "B" {
+      l = int($2 * W + 0.5); t = int($3 * H + 0.5)
+      R = int(($2 + $4) * W + 0.5) - 1; b = int(($3 + $5) * H + 0.5) - 1
+      if (l < 0) l = 0; if (t < 0) t = 0; if (R >= W) R = W - 1; if (b >= H) b = H - 1
+      for (r = t; r <= b; r++) for (c = l; c <= R; c++) put(r, c, (r == t || r == b) ? "─" : (c == l || c == R) ? "│" : " ")
+      put(t, l, "┌"); put(t, R, "┐"); put(b, l, "└"); put(b, R, "┘")
+      n = substr($6, 1, R - l - 3)
+      for (i = 1; i <= length(n); i++) put(int((t + b) / 2), l + 1 + int((R - l - 1 - length(n)) / 2) + i - 1, substr(n, i, 1))
+    }
+    $1 == "D" { for (r = 0; r < H; r++) { line = ""; for (c = 0; c < W; c++) line = line cell[r, c]; print line } }
+    $1 == "T" { printf "  %s  %s\n", $2, $3 }
+  '
+}
+
+list() {
+  local name active mark file
+  active=$(active_loadout)
+  while read -r name; do
+    file=$(loadout_file "$name")
+    [[ -f $file ]] || continue
+    if [[ $name == "$active" ]]; then
+      mark="●"
+    elif [[ -f $LIVE_DIR/$name.json ]]; then
+      mark="○"
+    else
+      mark=" "
+    fi
+    printf '%s\t%s\t%s\n' "$mark" "$name" "$(jq -r '"\(.windows | length | "\(.) window\(if . == 1 then "" else "s" end)") on workspace \([.windows[].workspace] | unique | join(", "))"' "$file" 2>/dev/null || echo "unreadable")"
+  done < <(loadout_names; echo "$UNSAVED")
+}
+
+# Ask, after logging in, whether to reopen the loadout that was active last.
+offer_restore() {
+  local name try
+  [[ ! -f $LIVE_DIR/active ]] || return 0
+  name=$(last_active)
+  [[ -n $name && -f $(loadout_file "$name") ]] || return 0
+
+  # The shell that shows it may still be starting.
+  for try in {1..15}; do
+    omarchy-notification-send -g 󱂬 --sticky --transient "Restore $name?" "Reopen the loadout you were using last" \
+      --action "Restore" "$SELF" launch --with "$name" 2>/dev/null && return 0
+    sleep 1
+  done
+  return 1
+}
+
+save_as() {
+  local new
+  new=$(gum input --header="Save this desktop as" --placeholder="my project" --value="$1") || return 1
+  [[ -n $new ]] && (save "$new")
+}
+
+# Before leaving a desktop, offer to keep it as a loadout.
+offer_save() {
+  local target=$1 active count choice stay
+  local switch="Switch without saving" update new="Save this desktop as a new loadout first"
+  local -a choices=()
+  count=$(clients | jq 'map(select(.workspace.name | startswith("special:") | not)) | length')
+  (( count > 0 )) || return 0
+  active=$(active_loadout)
+  update="Save changes to $active first"
+
+  if [[ $target == "$active" ]]; then
+    [[ $target != "$UNSAVED" ]] || return 0
+    switch="Reset without saving"
+    stay="Resetting $target. Windows opened since it was saved move to $UNSAVED."
+    choices=("$switch" "$new")
+  elif [[ $active == "$UNSAVED" ]]; then
+    stay="Opening $target. Your open windows ($count) are hidden, and stay in $UNSAVED."
+    choices=("$switch" "$new")
+  else
+    stay="Opening $target. Your open windows ($count) are hidden, and stay with $active."
+    choices=("$switch" "$update" "$new")
+  fi
+
+  choice=$(gum choose --header="$stay" "${choices[@]}") || return 1
+  case $choice in
+  "$new") save_as "" ;;
+  "$update") (save "$active") ;;
+  esac
+}
+
+picker() {
+  local result key name new
+  [[ -f $STATE_DIR/defaults-added ]] || defaults
+  while true; do
+    result=$(list | fzf --delimiter='\t' --with-nth='{1} {2}  {3}' --layout=reverse --info=hidden --no-sort --cycle \
+      --prompt='Loadout > ' --expect=ctrl-s,ctrl-e,ctrl-r,ctrl-d \
+      --header=$'enter launch · ctrl-s save desktop · ctrl-e edit\nctrl-r rename · ctrl-d delete · ● active · ○ running' \
+      --preview="$(printf '%q' "$SELF") show {2}" --preview-window='down,65%')
+    # 1 is enter or a key with nothing to select, when every loadout is deleted.
+    (( $? < 2 )) || return 0
+    key=$(sed -n 1p <<<"$result")
+    name=$(sed -n 2p <<<"$result" | cut -f2)
+
+    case $key in
+    ctrl-s)
+      new=$(active_loadout)
+      [[ $new == "$UNSAVED" ]] && new=""
+      save_as "$new" || sleep 1
+      ;;
+    ctrl-e) [[ -n $name ]] && { (edit "$name") || sleep 2; } ;;
+    ctrl-r)
+      [[ -n $name ]] || continue
+      new=$(gum input --header="Rename $name to" --value="$name") || continue
+      [[ -z $new || $new == "$name" ]] || (rename "$name" "$new") || sleep 2
+      ;;
+    ctrl-d) [[ -n $name ]] && { (delete "$name") || sleep 1; } ;;
+    *)
+      [[ -n $name ]] || continue
+      offer_save "$name" || continue
+      # On its own, as this window closes while the loadout is opening.
+      setsid "$SELF" launch "$name" </dev/null &>/dev/null &
+      sleep 0.1
+      return 0
+      ;;
+    esac
+  done
+}
+
+usage() {
+  sed -n 's/^# omarchy:subcommand=/  respec /p' "$SELF"
+  echo "  respec — Pick a loadout"
+}
+
+case ${1:-} in
+"") picker ;;
+launch | save | edit | delete | show)
+  [[ -n ${2:-} ]] || fail "Usage: respec $1 <name>"
+  "$1" "$2"
+  ;;
+rename)
+  [[ -n ${2:-} && -n ${3:-} ]] || fail "Usage: respec rename <name> <new-name>"
+  rename "$2" "$3"
+  ;;
+list | defaults) "$1" ;;
+offer-restore) offer_restore ;;
+-h | --help) usage ;;
+*)
+  usage >&2
+  exit 1
+  ;;
+esac

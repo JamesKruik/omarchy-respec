@@ -1,0 +1,24 @@
+#!/bin/bash
+
+# Runs every part of the test side by side, each in its own hidden Hyprland.
+#
+#   OMARCHY_SOURCE=~/path/to/omarchy test/all
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+headless="${OMARCHY_SOURCE:?Set OMARCHY_SOURCE to a checkout of omacom/omarchy}/test/headless"
+logs=$(mktemp -d)
+status=0
+
+for part in rebuild switch tidy defaults reboot monitors monitors_changed plugin; do
+  bash "$headless" test/respec-test.sh "$part" >"$logs/$part" 2>&1 &
+  pids[$!]=$part
+done
+
+for pid in "${!pids[@]}"; do
+  wait "$pid" || status=1
+  echo "== ${pids[$pid]}"
+  cat "$logs/${pids[$pid]}"
+done
+
+rm -rf "$logs"
+exit "$status"
