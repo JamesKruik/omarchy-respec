@@ -3,7 +3,7 @@
 # Rebuilds real windows in a hidden nested Hyprland. test/all runs every part;
 # to run one, go through test/headless in a checkout of omacom/omarchy:
 #
-#   ~/path/to/omarchy/test/headless test/respec-test.sh rebuild|switch|tidy|defaults|reboot|monitors|monitors_changed|safety|plugin
+#   ~/path/to/omarchy/test/headless test/respec-test.sh rebuild|switch|tidy|defaults|reboot|monitors|monitors_changed|safety|login|plugin
 
 set -o pipefail
 
@@ -38,6 +38,7 @@ if [[ $1 == *.desktop ]]; then set -- "${1%.desktop}"; fi
 exec "$@"
 STUB
 printf '#!/bin/bash\necho "$@" >>"$LOG.notify"\n' >"$TMP/bin/omarchy-notification-send"
+printf '#!/bin/bash\necho "$@" >>"$LOG.journal"\n' >"$TMP/bin/logger"
 # Windows of a program that is not a terminal, as far as its name tells.
 cp "$(command -v foot)" "$TMP/bin/fakebrowser"
 printf '#!/bin/bash\nexec fakebrowser -a testbrowser sleep 300\n' >"$TMP/bin/testbrowser"
@@ -267,7 +268,7 @@ reboot() {
   rm -f "$LOG.notify"
   dsp 'focus({ workspace = "1" })'
 }
-offered() { respec offer-restore; cat "$LOG.notify" 2>/dev/null; rm -f "$LOG.notify"; }
+offered() { rm -f "$XDG_RUNTIME_DIR"/omarchy-loadout/*/login-done; respec offer-restore; cat "$LOG.notify" 2>/dev/null; rm -f "$LOG.notify"; }
 classes() { picture | jq -c 'map(.class) | sort'; }
 
 test_reboot() {
@@ -464,10 +465,65 @@ STUB
 }
 
 # Installed as a plugin, the picker is opened by its path, not found on the PATH.
+# How often the last loadout was offered since this was last asked.
+offers() { cat "$LOG.notify" 2>/dev/null | grep -c -- "--action Restore"; rm -f "$LOG.notify"; }
+
+test_login() {
+  local state="$XDG_STATE_HOME/omarchy/loadouts" first
+  jq '.windows |= map(select(.class == "single"))' "$file" >"$XDG_CONFIG_HOME/omarchy/loadouts/music.json"
+  check "it asks unless told otherwise" "$(respec at-login)" "ask: a notification offers to reopen the last loadout"
+
+  reboot
+  respec offer-restore & first=$!; respec offer-restore; wait "$first"
+  check "the plugin and an old hook together ask once" "$(offers)" "1"
+  respec offer-restore
+  check "restarting the shell does not ask again" "$(offers)" "0"
+
+  reboot; mv "$state/last-active" "$TMP/last-active"
+  respec offer-restore; mv "$TMP/last-active" "$state/last-active"; respec offer-restore
+  check "a login with nothing to offer stays quiet" "$(offers)" "0"
+
+  reboot; mv "$TMP/bin/omarchy-notification-send" "$TMP/send"
+  printf '#!/bin/bash\nmv "$TMP_SEND" "$0"; exit 1\n' >"$TMP/bin/omarchy-notification-send"; chmod +x "$TMP/bin/omarchy-notification-send"
+  TMP_SEND="$TMP/send" respec offer-restore
+  check "a shell that is still starting is tried again" "$(offers)" "1"
+
+  reboot; mkdir -p "$TMP/home/.local/state/omarchy/notifications"
+  jq -n '[{summary: "Restore old?", execArgv: (["/x/bin/respec", "launch", "--with", "old"] | tojson)},
+    {summary: "Mail", execArgv: ""}, {summary: "Other", execArgv: (["/x/other", "launch", "--with", "a"] | tojson)}]' \
+    >"$TMP/home/.local/state/omarchy/notifications/live.json"
+  # The first call comes before the shell has brought the old card back.
+  printf '#!/bin/bash\necho "$@" >>"$LOG.shell"\n(( $(wc -l <"$LOG.shell") > 1 )) && echo ok || echo none\n' >"$TMP/bin/omarchy-shell"
+  chmod +x "$TMP/bin/omarchy-shell"; rm -f "$LOG.shell"
+  HOME="$TMP/home" respec offer-restore
+  check "an offer left from before is closed, and nothing else" "$(sort -u "$LOG.shell") $(wc -l <"$LOG.shell")" "notifications dismiss Restore old? 2"
+  check "the new one stays until it is answered" "$(grep -c -- --sticky "$LOG.notify") $(grep -c -- --transient "$LOG.notify") $(offers)" "1 0 1"
+  rm "$TMP/bin/omarchy-shell"
+
+  respec at-login off >/dev/null; reboot
+  respec offer-restore
+  check "off does nothing" "$(offers) $(addresses)" "0 []"
+
+  respec at-login sometimes </dev/null &>/dev/null
+  check "a setting that does not exist is refused" "$? $(respec at-login)" "1 off: nothing happens at login"
+
+  respec at-login restore >/dev/null; reboot
+  respec offer-restore </dev/null; sleep 0.3
+  check "restore reopens the loadout" "$(picture)" "$landed"
+  check "without asking, and says so in the journal" "$(offers) $(tail -1 "$LOG.journal")" "0 -t respec -- Restoring coding"
+  check "and leaves nothing locked" "$(flock -n "$(echo "$XDG_RUNTIME_DIR"/omarchy-loadout/*/login-lock)" echo free)" "free"
+  close_all; respec offer-restore </dev/null; sleep 0.3
+  check "only once a session" "$(addresses)" "[]"
+
+  reboot
+  respec offer-restore </dev/null & first=$!; sleep 1; respec launch music </dev/null; wait "$first"
+  check "a loadout picked meanwhile is left alone" "$(cat "$XDG_RUNTIME_DIR"/omarchy-loadout/*/active)" "music"
+}
+
 test_plugin() {
   local plugin="$TMP/plugin folder" command before
   mkdir "$plugin"
-  cp -r "$ROOT"/{bin,i18n,manifest.json,BarWidget.qml} "$plugin/"
+  cp -r "$ROOT"/{bin,i18n,manifest.json,BarWidget.qml,Service.qml} "$plugin/"
   check "it is a valid plugin" "$(omarchy-plugin-validate "$plugin" 2>&1)" ""
   check "the button and manifest agree on the id" "$(sed -n 's/.*moduleName: "\(.*\)"/\1/p' "$plugin/BarWidget.qml")" "$(jq -r .id "$plugin/manifest.json")"
 

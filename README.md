@@ -1,3 +1,5 @@
+<img src="logo.svg" alt="" width="96" height="96">
+
 # Respec
 
 **Switch your whole desktop between projects.**
@@ -59,7 +61,7 @@ o.bind("SUPER + CTRL + ALT + L", "Respec", "omarchy-launch-tui --app-id=TUI.floa
 
 `TUI.float` makes it a floating window, so it does not disturb the layout you are saving.
 
-To be asked after a reboot whether to restore the loadout you were using, add a login hook:
+Without the plugin, nothing runs Respec when you log in. To have it offer your last loadout then, as the plugin does, add a login hook:
 
 ```bash
 mkdir -p ~/.config/omarchy/hooks/post-boot.d
@@ -68,6 +70,8 @@ cat >~/.config/omarchy/hooks/post-boot.d/respec <<'HOOK'
 ~/.local/bin/respec offer-restore
 HOOK
 ```
+
+If you added this hook for version 1.0, you can delete it. Keeping it does no harm: you are still asked only once.
 
 ### Update and remove
 
@@ -79,7 +83,7 @@ omarchy plugin remove io.github.jameskruik.respec
 Before removing it, launch each loadout marked ○, and `unsaved`, to get at any windows that are still hidden. Then remove the link and any extras you added:
 
 ```bash
-rm ~/.local/bin/respec ~/.config/omarchy/hooks/post-boot.d/respec
+rm -f ~/.local/bin/respec ~/.config/omarchy/hooks/post-boot.d/respec
 ```
 
 Your saved loadouts are kept. To delete them too, remove `~/.config/omarchy/loadouts/` and `~/.local/state/omarchy/loadouts/`.
@@ -122,7 +126,8 @@ Everything is also a command. Quote names that have spaces.
 | `respec show <name>` | Draw its workspaces |
 | `respec list` | List all loadouts |
 | `respec defaults` | Add back missing default loadouts |
-| `respec offer-restore` | Offer to reopen the last loadout, for the login hook |
+| `respec at-login [ask\|restore\|off]` | Show or set what happens [at login](#at-login) |
+| `respec offer-restore` | Do that now, once per session; the plugin runs it for you |
 
 ### Change a loadout
 
@@ -136,8 +141,22 @@ To change what a window opens, press ctrl-e and pick the window. You can change 
 - **You always land on workspace 1,** whichever workspace you were on when you saved.
 - **Nothing is opened twice.** If a loadout needs something that is already open in another, that window moves to its new place, and moves back when you return. Terminals count as the same when they run the same program in the same folder. A browser window is reused if the loadout lists no pages for it, or if it was opened on those same pages.
 - **Windows that are in no loadout go to `unsaved`.** Launch it to get them back. When you switch away from them they are also written to disk, so launching `unsaved` after a reboot reopens them next to whatever is open by then.
-- **After a reboot you can pick up where you were.** With the login hook installed, a notification offers to restore the last loadout you used. It comes back as you last saved it, without later changes. If you ignore it, it is offered again next time.
+- **After a reboot you can pick up where you were.** A notification offers to restore the last loadout you used; see [At login](#at-login).
 - **Launching the active loadout resets it:** closed windows are reopened, everything goes back in place, and windows you opened since move to `unsaved`.
+
+### At login
+
+When you log in, the plugin offers to restore the last loadout you used. There is nothing to set up. It comes back as you last saved it, without later changes. The offer stays on screen until you answer it, even if the shell restarts. If you log out without answering, you are asked again next time. If you were on `unsaved`, there is nothing to offer.
+
+To change that, run one of these:
+
+```bash
+respec at-login restore   # reopen it without asking
+respec at-login off       # do nothing
+respec at-login ask       # ask, as at first
+```
+
+If the offer does not appear, `journalctl --user -b -t respec` says what was decided.
 
 ## Default loadouts
 
